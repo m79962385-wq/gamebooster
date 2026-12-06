@@ -1,0 +1,304 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: Create project files
+        run: |
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts << 'EOF_SETTINGS'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "GameBooster"
+          include(":app")
+          EOF_SETTINGS
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts << 'EOF_ROOT'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_ROOT
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties << 'EOF_PROPS'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF_PROPS
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts << 'EOF_APP'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.gamebooster"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.gamebooster"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_APP
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml << 'EOF_MANIFEST'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="Game Booster"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+              </application>
+          </manifest>
+          EOF_MANIFEST
+          mkdir -p $(dirname app/src/main/java/com/example/gamebooster/MainActivity.kt)
+          cat > app/src/main/java/com/example/gamebooster/MainActivity.kt << 'EOF_KOTLIN'
+          package com.example.gamebooster
+
+          import android.app.Activity
+          import android.app.ActivityManager
+          import android.app.NotificationManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ApplicationInfo
+          import android.content.pm.ShortcutInfo
+          import android.content.pm.ShortcutManager
+          import android.graphics.Color
+          import android.graphics.drawable.Icon
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.AlarmClock
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              companion object {
+                  const val ACTION_BOOST = "com.example.gamebooster.BOOST"
+              }
+
+              // Global, India (BGMI), Korea, Vietnam, Taiwan versions
+              private val pubgPackages = listOf(
+                  "com.tencent.ig", "com.pubg.imobile", "com.pubg.krmobile",
+                  "com.vng.pubgmobile", "com.rekoo.pubgm"
+              )
+
+              // Cooldown reminder choices in minutes (0 = off)
+              private val reminderChoices = listOf(30, 45, 60, 20, 0)
+              private var reminderIndex = 0
+
+              private lateinit var ramText: TextView
+              private lateinit var logText: TextView
+              private lateinit var reminderButton: Button
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val prefs = getSharedPreferences("booster", Context.MODE_PRIVATE)
+                  reminderIndex = prefs.getInt("reminderIndex", 0).coerceIn(0, reminderChoices.lastIndex)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(48, 96, 48, 48)
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "Game Booster"
+                      textSize = 28f
+                      gravity = Gravity.CENTER
+                  })
+
+                  ramText = TextView(this).apply { textSize = 18f; setPadding(0, 48, 0, 48) }
+                  root.addView(ramText)
+
+                  root.addView(button("BOOST & LAUNCH PUBG") { boostAndLaunch() })
+                  root.addView(button("Restore normal mode") { restoreNormal() })
+
+                  reminderButton = button("") {
+                      reminderIndex = (reminderIndex + 1) % reminderChoices.size
+                      prefs.edit().putInt("reminderIndex", reminderIndex).apply()
+                      updateReminderLabel()
+                  }
+                  root.addView(reminderButton)
+                  updateReminderLabel()
+
+                  root.addView(button("Add one-tap shortcut to home screen") { pinShortcut() })
+                  root.addView(button("Restrict background apps (Battery settings)") {
+                      startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                  })
+                  root.addView(button("Developer options") {
+                      startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                  })
+
+                  logText = TextView(this).apply {
+                      textSize = 14f
+                      setTextColor(Color.LTGRAY)
+                      setPadding(0, 48, 0, 0)
+                  }
+                  root.addView(logText)
+
+                  setContentView(root)
+                  refreshRam()
+
+                  // Opened from the home screen shortcut: boost straight away
+                  if (savedInstanceState == null && intent?.action == ACTION_BOOST) {
+                      boostAndLaunch()
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refreshRam()
+              }
+
+              private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
+                  text = label
+                  setOnClickListener { onClick() }
+              }
+
+              private fun updateReminderLabel() {
+                  val min = reminderChoices[reminderIndex]
+                  reminderButton.text =
+                      if (min == 0) "Cooldown reminder: OFF (tap to change)"
+                      else "Cooldown reminder: after $min min (tap to change)"
+              }
+
+              private fun memInfo(): ActivityManager.MemoryInfo {
+                  val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                  return ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
+              }
+
+              private fun freeRamMb() = memInfo().availMem / (1024 * 1024)
+
+              private fun refreshRam() {
+                  val m = memInfo()
+                  ramText.text = "Free RAM: ${m.availMem / (1024 * 1024)} MB / ${m.totalMem / (1024 * 1024)} MB"
+              }
+
+              private fun boostAndLaunch() {
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+                  // 1. Do Not Disturb (needs one-time permission)
+                  if (!nm.isNotificationPolicyAccessGranted) {
+                      logText.text = "Grant Do Not Disturb access, then tap Boost again."
+                      startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                      return
+                  }
+                  nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALARMS)
+
+                  // 2. Find the installed PUBG version
+                  val pubg = pubgPackages.firstOrNull { packageManager.getLaunchIntentForPackage(it) != null }
+                  if (pubg == null) {
+                      logText.text = "PUBG not found. Install it first."
+                      return
+                  }
+
+                  // 3. Kill background processes of user-installed apps
+                  val before = freeRamMb()
+                  val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                  var targeted = 0
+                  packageManager.getInstalledApplications(0)
+                      .filter { it.flags and ApplicationInfo.FLAG_SYSTEM == 0 }
+                      .filter { it.packageName != packageName && it.packageName != pubg }
+                      .forEach {
+                          am.killBackgroundProcesses(it.packageName)
+                          targeted++
+                      }
+
+                  // 4. Launch PUBG after memory has been reclaimed
+                  logText.text = "Cleared $targeted apps. Launching..."
+                  Handler(Looper.getMainLooper()).postDelayed({
+                      val after = freeRamMb()
+                      logText.text = "Freed about ${maxOf(0, after - before)} MB. DND on."
+                      refreshRam()
+                      setCooldownTimer()
+                      startActivity(packageManager.getLaunchIntentForPackage(pubg))
+                  }, 1200)
+              }
+
+              // Uses the phone's Clock app timer, so it rings even while PUBG is open
+              private fun setCooldownTimer() {
+                  val min = reminderChoices[reminderIndex]
+                  if (min == 0) return
+                  val timer = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                      putExtra(AlarmClock.EXTRA_LENGTH, min * 60)
+                      putExtra(AlarmClock.EXTRA_MESSAGE, "Take a break - let your phone cool down")
+                      putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                  }
+                  try {
+                      startActivity(timer)
+                  } catch (e: Exception) {
+                      logText.text = "No Clock app found for the cooldown timer."
+                  }
+              }
+
+              private fun pinShortcut() {
+                  val sm = getSystemService(ShortcutManager::class.java)
+                  if (sm == null || !sm.isRequestPinShortcutSupported) {
+                      logText.text = "Your launcher doesn't support pinned shortcuts."
+                      return
+                  }
+                  val launch = Intent(this, MainActivity::class.java).apply { action = ACTION_BOOST }
+                  val info = ShortcutInfo.Builder(this, "boost_pubg")
+                      .setShortLabel("Boost PUBG")
+                      .setLongLabel("Boost & launch PUBG")
+                      .setIcon(Icon.createWithResource(this, android.R.drawable.ic_media_play))
+                      .setIntent(launch)
+                      .build()
+                  sm.requestPinShortcut(info, null)
+              }
+
+              private fun restoreNormal() {
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  if (nm.isNotificationPolicyAccessGranted) {
+                      nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
+                  }
+                  logText.text = "Notifications restored."
+              }
+          }
+          EOF_KOTLIN
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GameBooster-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
